@@ -184,14 +184,14 @@ nav a,.logo,#menu{color:#fff7e0}
 
 <div id="login"><svg class="lotus" viewBox="0 0 64 44" width="54" aria-hidden="true"><ellipse cx="32" cy="24" rx="7" ry="19" fill="#e8458b" transform="rotate(-62 32 40)"/><ellipse cx="32" cy="24" rx="7" ry="19" fill="#e8458b" transform="rotate(62 32 40)"/><ellipse cx="32" cy="24" rx="7" ry="19" fill="#f56ea5" transform="rotate(-32 32 40)"/><ellipse cx="32" cy="24" rx="7" ry="19" fill="#f56ea5" transform="rotate(32 32 40)"/><ellipse cx="32" cy="24" rx="7" ry="19" fill="#ffa6cb" transform="rotate(0 32 40)"/><circle cx="32" cy="38" r="3.5" fill="#f6c453"/></svg><h2>Admin sign in</h2><form id="lf"><input name="e" type="email" placeholder="Email" required autocomplete="username"><input name="p" type="password" placeholder="Password" required autocomplete="current-password"><button>Sign in</button></form></div>
 <div id="app" hidden>
-  <div class="tabs"><button data-t="site">Site</button><button data-t="books">Books</button><button data-t="quotes">Quotes</button><button data-t="messages">Messages</button><button class="r" id="out">Sign out</button></div>
+  <div class="tabs"><button data-t="site">Site</button><button data-t="books">Books</button><button data-t="quotes">Quotes</button><button data-t="messages">Messages</button><button data-t="data">Export / Import</button><button class="r" id="out">Sign out</button></div>
   <div id="main"></div>
 </div>
 <p id="note" role="status"></p>
 
 </div>
 <script type="module">
-const CFG={apiKey:"YOUR_API_KEY",authDomain:"YOUR_PROJECT.firebaseapp.com",projectId:"YOUR_PROJECT",storageBucket:"YOUR_PROJECT.firebasestorage.app",appId:"YOUR_APP_ID"};
+const CFG={apiKey:"AIzaSyCDINpC9vIcQMPx5OQjKJXnuU6Bq9EOtmc",authDomain:"suren-de138.firebaseapp.com",projectId:"suren-de138",storageBucket:"suren-de138.firebasestorage.app",appId:"1:1029526038256:web:bec9f506ae5cf6b4b38435"};
 const DOCS=`projects/${CFG.projectId}/databases/(default)/documents`,API="https://firestore.googleapis.com/v1/"+DOCS;
 const $=s=>document.querySelector(s);
 // Safety: only http(s) URLs are used and all text is inserted with textContent (no innerHTML, so no XSS).
@@ -303,7 +303,55 @@ async function collect(f,kind,old={}){
   return o;
 }
 const guard=fn=>async e=>{e?.preventDefault?.();note("Working…");try{await fn(e);note("Saved.")}catch(x){note(x.message)}};
+const all=async c=>(await getDocs(collection(db,c))).docs.map(d=>({id:d.id,...d.data()}));
+const byOrder=(a,b)=>a.displayOrder-b.displayOrder;
+async function gather(){
+  const site=(await getDoc(doc(db,"site","main"))).data()||{};
+  const messages=(await all("messages")).map(m=>({...m,createdAt:m.createdAt?.toDate?m.createdAt.toDate().toISOString():m.createdAt||""}));
+  return{site,books:(await all("books")).sort(byOrder),quotes:(await all("quotes")).sort(byOrder),messages};
+}
+// Excel support loads only when needed (SheetJS, pinned version, from cdnjs)
+const XL=()=>window.XLSX?Promise.resolve(window.XLSX):new Promise((ok,no)=>document.head.append(el("script",{src:"https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js",onload:()=>ok(window.XLSX),onerror:()=>no(Error("Could not load the Excel library"))})));
+async function exportData(kind){
+  const d=await gather(),name=`author-site-${new Date().toISOString().slice(0,10)}`;
+  if(kind==="json"){const a=el("a",{href:URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:"application/json"})),download:name+".json"});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4);return"Exported JSON."}
+  const X=await XL(),wb=X.utils.book_new(),add=(n,rows)=>X.utils.book_append_sheet(wb,X.utils.json_to_sheet(rows),n);
+  add("Site",Object.entries(d.site).map(([key,value])=>({key,value})));add("Books",d.books);add("Quotes",d.quotes);add("Messages",d.messages);
+  X.writeFile(wb,name+".xlsx");return"Exported Excel.";
+}
+// Import is whitelisted per field, trimmed, and every link must be http(s)
+const clean=(kind,r)=>{const o={};for(const [n,,k] of FIELDS[kind]){let v=r[n];
+  if(k==="c")v=v===true||String(v).toLowerCase()==="true";
+  else{v=v==null?"":String(v).trim().slice(0,5000);if(k==="u"||k==="f")v=cleanUrl(v)}
+  o[n]=v}return o};
+async function importData(f){
+  if(!f)throw Error("Choose a .json or .xlsx file first");
+  if(f.size>5e6)throw Error("File too large (max 5 MB)");
+  let d;
+  if(/\.json$/i.test(f.name))d=JSON.parse(await f.text());
+  else{const X=await XL(),wb=X.read(await f.arrayBuffer()),sh=n=>wb.Sheets[n]?X.utils.sheet_to_json(wb.Sheets[n]):[];
+    d={site:Object.fromEntries(sh("Site").map(r=>[r.key,r.value])),books:sh("Books"),quotes:sh("Quotes")}}
+  if(!d||typeof d!=="object")throw Error("Unrecognised file");
+  if(!confirm("Import will overwrite site content and add or overwrite books and quotes. Continue?"))return"Cancelled.";
+  let n=0;
+  if(d.site&&typeof d.site==="object"&&Object.keys(d.site).length){await setDoc(doc(db,"site","main"),clean("site",d.site),{merge:true});n++}
+  for(const kind of["books","quotes"]){
+    const rows=(Array.isArray(d[kind])?d[kind]:[]).slice(0,500);
+    for(const [i,r] of rows.entries()){
+      if(!r||typeof r!=="object")continue;
+      const o={...clean(kind,r),displayOrder:r.displayOrder!==""&&Number.isFinite(+r.displayOrder)?+r.displayOrder:i+1};
+      if(!o[kind==="books"?"title":"quoteText"])continue;
+      const id=/^[A-Za-z0-9]{1,40}$/.test(r.id||"")?r.id:null;
+      id?await setDoc(doc(db,kind,id),o):await addDoc(collection(db,kind),o);n++;
+    }}
+  return`Imported ${n} items.`;
+}
+const run=f=>async()=>{note("Working…");try{note(await f())}catch(x){note(x.message)}};
 const views={
+ async data(){const file=el("input",{type:"file",accept:".json,.xlsx",style:"display:block"});
+  $("#main").replaceChildren(el("h2",{textContent:"Export"}),el("p",{textContent:"Download site content, books, quotes and visitor messages."}),
+   el("button",{textContent:"Export JSON",onclick:run(()=>exportData("json"))}),el("button",{className:"g",textContent:"Export Excel",onclick:run(()=>exportData("xlsx"))}),
+   el("h2",{textContent:"Import"}),el("p",{textContent:"Restores site content, books and quotes from a JSON or Excel file made by Export. Messages are export-only."}),file,el("button",{className:"r",textContent:"Import file",onclick:run(()=>importData(file.files[0]))}))},
  async site(){const r=doc(db,"site","main"),d=(await getDoc(r)).data()||{},f=form("site",d);
   f.onsubmit=guard(async()=>setDoc(r,await collect(f,"site",d),{merge:true}));$("#main").replaceChildren(el("h2",{textContent:"Site content"}),f)},
  async books(){const s=await getDocs(query(collection(db,"books"),orderBy("displayOrder"))),list=s.docs;
